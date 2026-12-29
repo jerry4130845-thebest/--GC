@@ -1,0 +1,9 @@
+Manifest-Version: 1.0
+Specification-Title: allocationlens
+Specification-Vendor: Allocation Lens
+Specification-Version: 1
+Implementation-Title: allocationlens
+Implementation-Version: 0.1.0
+Implementation-Vendor: Allocation Lens
+Implementation-Timestamp: 2026-12-27T18:36:57-0600
+

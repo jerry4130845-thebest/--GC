@@ -1,0 +1,488 @@
+--- a/allocationlens\src\main\java\dev\jerry\allocationlens\Allocationlens.java
++++ b/allocationlens\src\main\java\dev\jerry\allocationlens\Allocationlens.java
+@@ -1,28 +1,112 @@
+-package dev.jerry.allocationlens;
+-
+-import com.mojang.logging.LogUtils;
+-import net.neoforged.bus.api.IEventBus;
+-import net.neoforged.bus.api.SubscribeEvent;
+-import net.neoforged.fml.common.Mod;
+-import net.neoforged.neoforge.common.NeoForge;
+-import net.neoforged.neoforge.event.server.ServerStartingEvent;
+-import org.slf4j.Logger;
+-
+-@Mod(Allocationlens.MODID)
+-public class Allocationlens {
+-    // [mc:fields]
+-    public static final String MODID = "allocationlens";
+-    private static final Logger LOGGER = LogUtils.getLogger();
+-
+-    public Allocationlens(IEventBus modEventBus) {
+-        // mod bus（IEventBus）：模组生命周期事件与 DeferredRegister 的注册挂载点。
+-        // game bus（NeoForge.EVENT_BUS）：游戏运行期事件；@SubscribeEvent 方法所在对象需先注册。
+-        NeoForge.EVENT_BUS.register(this);
+-        // [mc:init]
+-    }
+-
+-    @SubscribeEvent
+-    public void onServerStarting(ServerStartingEvent event) {
+-        LOGGER.info("{} server starting", MODID);
+-    }
+-}
++package dev.jerry.allocationlens;
++
++import com.mojang.logging.LogUtils;
++import java.nio.file.Path;
++import java.util.HashMap;
++import java.util.Map;
++import java.util.concurrent.CountDownLatch;
++import java.util.concurrent.TimeUnit;
++import net.minecraft.client.Minecraft;
++import net.minecraft.commands.Commands;
++import net.minecraft.network.chat.Component;
++import net.neoforged.api.distmarker.Dist;
++import net.neoforged.fml.common.Mod;
++import net.neoforged.neoforge.client.event.RegisterClientCommandsEvent;
++import net.neoforged.neoforge.client.event.RenderFrameEvent;
++import net.neoforged.neoforge.common.NeoForge;
++
++@Mod(value = "allocationlens", dist = Dist.CLIENT)
++public final class Allocationlens {
++    private CountDownLatch stop; // client thread owns session transitions
++    private Capture active;
++
++    public Allocationlens() {
++        NeoForge.EVENT_BUS.addListener(this::commands);
++        NeoForge.EVENT_BUS.addListener(this::frame);
++    }
++
++    private void commands(RegisterClientCommandsEvent event) {
++        var root = Commands.literal("gc");
++        for (String name : new String[]{"monior", "monitor"}) {
++            root.then(Commands.literal(name)
++                .then(Commands.literal("start").executes(ctx -> start()))
++                .then(Commands.literal("stop").executes(ctx -> stop())));
++        }
++        event.getDispatcher().register(root);
++    }
++
++    private void frame(RenderFrameEvent.Pre event) {
++        if (active != null) active.frame(System.nanoTime());
++    }
++
++    private static void say(String text) {
++        Minecraft.getInstance().gui.getChat().addMessage(Component.literal("[Allocation Lens] " + text));
++    }
++
++    private int start() {
++        if (stop != null) {
++            say(stop.getCount() == 0 ? "报告处理中，请稍候。" : "正在启动或记录中，请用 /gc monior stop 结束。");
++            return 0;
++        }
++        Minecraft mc = Minecraft.getInstance();
++        Path dir = mc.gameDirectory.toPath().resolve("allocationlens/reports");
++        CountDownLatch signal = stop = new CountDownLatch(1);
++        say("正在准备 JFR，请等待开始提示…");
++        Thread.ofPlatform().daemon().name("Allocation Lens").start(() -> run(mc, dir, signal));
++        return 1;
++    }
++
++    private int stop() {
++        if (stop == null || stop.getCount() == 0) {
++            say(stop == null ? "没有正在记录的会话。" : "正在生成报告。");
++            return 0;
++        }
++        active = null;
++        stop.countDown();
++        say("正在停止并生成本地报告…");
++        return 1;
++    }
++
++    private void run(Minecraft mc, Path dir, CountDownLatch signal) {
++        try (Capture capture = new Capture()) {
++            capture.start();
++            mc.execute(() -> {
++                if (signal.getCount() != 0) {
++                    active = capture;
++                    say("已开始记录。用 /gc monior stop 生成报告，最长 5 分钟。");
++                }
++            });
++            if (!signal.await(5, TimeUnit.MINUTES)) {
++                signal.countDown();
++                // Hand off the frame buffer only after the last client write.
++                CountDownLatch detached = new CountDownLatch(1);
++                mc.execute(() -> { active = null; detached.countDown(); });
++                detached.await();
++            }
++            capture.finish();
++            Path report = capture.report(dir, packages());
++            LogUtils.getLogger().info("Allocation Lens: {}", report.toAbsolutePath());
++            mc.execute(() -> done("报告已生成：allocationlens/reports/" + report.getFileName()));
++        } catch (Exception | LinkageError e) {
++            LogUtils.getLogger().error("Allocation Lens recording failed", e);
++            mc.execute(() -> done("记录失败：" + e.getClass().getSimpleName()
++                + "，请检查 Java 21 的 JFR 支持、目录写入权限及游戏日志。"));
++        }
++    }
++
++    private void done(String message) {
++        active = null;
++        stop = null;
++        say(message);
++    }
++
++    private static Map<String,String> packages() {
++        Map<String,String> owners = new HashMap<>();
++        ModuleLayer layer = Allocationlens.class.getModule().getLayer();
++        if (layer != null) for (Module module : layer.modules()) {
++            for (String pkg : module.getPackages())
++                owners.merge(pkg, module.getName(), (a,b) -> "未知(共享包)");
++        }
++        return owners;
++    }
++}
+--- /dev/null
++++ b/allocationlens/src/main/java/dev/jerry/allocationlens/Capture.java
+@@ -0,0 +1,177 @@
++package dev.jerry.allocationlens;
++
++import java.io.*;
++import java.nio.file.*;
++import java.time.*;
++import java.time.format.DateTimeFormatter;
++import java.util.*;
++import jdk.jfr.*;
++import jdk.jfr.consumer.*;
++
++/** One short, explicitly requested recording. Only frame() runs on the render thread. */
++final class Capture implements AutoCloseable {
++    private final long[] frames = new long[524288];
++    private long count, origin, end;
++    private Instant wall;
++    private final Recording recording = new Recording();
++    private final Map<String,Long> sources = new HashMap<>(), types = new HashMap<>(), paths = new HashMap<>();
++    private final List<long[]> pauses = new ArrayList<>();
++    private long weight, samples, lost;
++    private double seconds;
++    private boolean aligned;
++
++    void start() {
++        recording.setMaxSize(64L << 20);
++        recording.enable("jdk.ObjectAllocationSample").withStackTrace().with("throttle", "150/s");
++        recording.enable("jdk.GCPhasePause").withoutThreshold();
++        recording.enable("jdk.DataLoss");
++        recording.start();
++        wall = Instant.now();
++        origin = System.nanoTime();
++    }
++
++    void frame(long now) {
++        frames[(int)(count++ % frames.length)] = now - origin;
++    }
++
++    void finish() {
++        end = System.nanoTime() - origin;
++        aligned = Math.abs(Duration.between(wall, Instant.now()).toNanos() - end) < 2_000_000;
++        recording.stop();
++        seconds = Math.max(1e-9, end / 1e9);
++    }
++
++    @Override public void close() { recording.close(); }
++
++    Path report(Path dir, Map<String,String> owners) throws IOException {
++        Files.createDirectories(dir);
++        Path dump = Files.createTempFile("allocationlens-", ".jfr");
++        try {
++            recording.dump(dump);
++            try (RecordingFile file = new RecordingFile(dump)) {
++                while (file.hasMoreEvents()) {
++                    RecordedEvent e = file.readEvent();
++                    long t = Duration.between(wall, e.getStartTime()).toNanos();
++                    if (t > end) continue;
++                    switch (e.getEventType().getName()) {
++                        case "jdk.ObjectAllocationSample" -> { if (t >= 0) sample(e, owners); }
++                        case "jdk.GCPhasePause" -> {
++                            long to = Math.min(end, t + e.getDuration().toNanos());
++                            if (to > Math.max(0,t)) pauses.add(new long[]{Math.max(0,t), to});
++                        }
++                        case "jdk.DataLoss" -> lost++;
++                    }
++                }
++            }
++        } finally { Files.deleteIfExists(dump); }
++        StringWriter text = new StringWriter();
++        try (Formatter out = new Formatter(text, Locale.ROOT)) {
++            out.format("Allocation Lens 0.1.0 | Minecraft 1.21.1 | Java %s%n%s | %.3f 秒%n",
++                Runtime.version(), wall.atZone(ZoneId.systemDefault()), seconds);
++            out.format("整个 JVM（包括后台线程）| 分配样本 %d | 丢失事件通知 %d%n", samples, lost);
++            out.format("采样估算，不是存活量、垃圾量或泄漏证明。来源取首个非 JDK 栈帧的包/模块，Mixin 归属可能偏差。%n");
++            if (samples < 30 || seconds < 5) out.format("样本少或时间太短，建议复测 60 秒。%n");
++            if (lost > 0 || recording.getSize() >= (60L << 20)) out.format("数据可能不完整，建议缩短采样。%n");
++            if (weight > 0) {
++                out.format("估算总分配 %.2f MiB | %.2f MiB/s%n", weight / 1048576d, weight / 1048576d / seconds);
++                top(out, "来源模块（推测）", sources);
++                top(out, "分配类型", types);
++                top(out, "调用路径：来源 | 线程 | 类型 | 分配点 ← 调用者", paths);
++            } else out.format("没有分配样本，无法估算分配速度。%n");
++            timing(out);
++        }
++        String stamp = DateTimeFormatter.ofPattern("yyyyMMdd-HHmmss-SSS").format(LocalDateTime.now());
++        return Files.writeString(dir.resolve("allocationlens-" + stamp + ".txt"), text.toString(), StandardOpenOption.CREATE_NEW);
++    }
++
++    private void sample(RecordedEvent e, Map<String,String> owners) {
++        long bytes = e.getLong("weight");
++        String type = e.getClass("objectClass").getName();
++        if (type.startsWith("[")) {
++            int dims = type.lastIndexOf('[') + 1;
++            String element = switch (type.charAt(dims)) {
++                case 'B' -> "byte"; case 'C' -> "char"; case 'D' -> "double";
++                case 'F' -> "float"; case 'I' -> "int"; case 'J' -> "long";
++                case 'S' -> "short"; case 'Z' -> "boolean";
++                default -> type.substring(dims + 1, type.length() - 1);
++            };
++            type = element + "[]".repeat(dims);
++        }
++        samples++;
++        weight += bytes;
++        types.merge(type, bytes, Long::sum);
++        String source = null;
++        StringJoiner stack = new StringJoiner(" ← ");
++        int depth = 0;
++        if (e.getStackTrace() != null) for (RecordedFrame f : e.getStackTrace().getFrames()) {
++            RecordedMethod m = f.getMethod();
++            if (m == null) continue;
++            String cls = m.getType().getName();
++            if (depth++ < 8) stack.add(cls + "." + m.getName() + ":" + f.getLineNumber());
++            if (source != null || cls.startsWith("java.") || cls.startsWith("jdk.")
++                || cls.startsWith("sun.") || cls.startsWith("javax.")) continue;
++            String pkg = cls.substring(0, Math.max(0, cls.lastIndexOf('.')));
++            source = cls.startsWith("net.minecraft.") ? "Minecraft" : owners.getOrDefault(pkg, "未知: " + pkg);
++            if (depth > 8) stack.add("… " + cls + "." + m.getName());
++            if (depth >= 8) break;
++        }
++        if (source == null) source = "未知/JDK";
++        sources.merge(source, bytes, Long::sum);
++        String thread = e.getThread() == null ? "?" : e.getThread().getJavaName();
++        String key = source + " | " + thread + " | " + type + " | " + (depth == 0 ? "无栈" : stack);
++        if (paths.size() >= 12000 && !paths.containsKey(key)) key = "其余路径（达到聚合上限）";
++        paths.merge(key, bytes, Long::sum);
++    }
++
++    private void top(Formatter out, String title, Map<String,Long> map) {
++        out.format("%n## %s（前 30）%n", title);
++        map.entrySet().stream().sorted(Map.Entry.<String,Long>comparingByValue().reversed()).limit(30)
++            .forEach(row -> out.format("%8.2f MiB/s %5.1f%%  %s%n", row.getValue() / 1048576d / seconds,
++                100d * row.getValue() / weight, row.getKey()));
++    }
++
++    private void timing(Formatter out) {
++        pauses.sort(Comparator.comparingLong(p -> p[0]));
++        long total = 0, longest = 0, last = 0;
++        for (long[] p : pauses) {
++            total += Math.max(0, p[1] - Math.max(last, p[0]));
++            longest = Math.max(longest, p[1] - p[0]);
++            last = Math.max(last, p[1]);
++        }
++        out.format("%n## GC 顶层暂停：观测 %d 次 | 合计 %.3f ms | 最长 %.3f ms%n", pauses.size(), total/1e6, longest/1e6);
++        if (pauses.isEmpty()) out.format("没有观测到暂停事件，无法判断慢帧是否与 GC 有关。%n");
++        if (!aligned) out.format("时钟漂移，暂停对齐不可用。%n");
++        int n = (int)Math.min(count, frames.length) - 1;
++        if (n < 1) { out.format("有效帧不足。%n"); return; }
++        long first = count - n - 1;
++        long[] durations = new long[n];
++        int slow = 0, over16 = 0, over33 = 0, hits = 0, j = 0;
++        boolean match = aligned && !pauses.isEmpty() && lost == 0;
++        StringBuilder details = new StringBuilder();
++        for (int i=0; i<n; i++) {
++            long a = frames[(int)((first+i) % frames.length)], b = frames[(int)((first+i+1) % frames.length)];
++            long duration = durations[i] = b-a;
++            if (duration <= 10_000_000) continue;
++            slow++;
++            if (duration > 16_670_000) over16++;
++            if (duration > 33_330_000) over33++;
++            while (j < pauses.size() && pauses.get(j)[1] <= a) j++;
++            long upto = a, overlap = 0;
++            for (int k=j; k<pauses.size() && pauses.get(k)[0]<b; k++) {
++                long[] p = pauses.get(k);
++                overlap += Math.max(0, Math.min(b,p[1])-Math.max(upto,p[0]));
++                upto = Math.max(upto,p[1]);
++            }
++            if (overlap > 0) hits++;
++            if (slow <= 200) details.append(String.format(Locale.ROOT,"%9.3f s   %8.3f ms   %s%n", a/1e9, duration/1e6,
++                match ? String.format(Locale.ROOT,"%.3f / %.3f ms", overlap/1e6, (duration-overlap)/1e6) : "未知"));
++        }
++        Arrays.sort(durations);
++        int tail = (n+99)/100;
++        double mean = Arrays.stream(durations,n-tail,n).average().orElseThrow();
++        out.format("渲染帧间隔 %d | 覆盖旧帧 %d | 1%% Low %.2f FPS（最慢 1%% 平均帧时换算）%n", n, first, 1e9/mean);
++        out.format("P50 %.3f ms | P99 %.3f ms | P99.9 %.3f ms%n", durations[(n-1)/2]/1e6, durations[n-1-n/100]/1e6, durations[n-1-n/1000]/1e6);
++        out.format(">10 ms: %d | >16.67 ms: %d | >33.33 ms: %d | >10 ms 且与暂停重叠: %s%n", slow, over16, over33, match ? hits : "未知");
++        out.format("慢帧前 200 条：相对时间 | 帧间隔 | 暂停交集 / 其余时间（重叠不证明因果）%n%s", details);
++    }
++}
+--- a/Plan.md
++++ b/Plan.md
+@@ -1,81 +1,81 @@
+-# 任务规划：Allocation Lens｜从源头减少 Minecraft 临时分配
+-
+-> **状态**：方向已确认（1A / 2ABC / 3B / 4A），尚未编码或实测。
+-> **预计影响文件数**：本轮 1 个，仅 Plan.md；实现范围待首次采样后确定。
+-
+----
+-
+-## 📋 Part 1：执行摘要（给人看 — 30秒速览）
+-
+-### 1. 目标与核心变更
+-- **我们要做什么**：找出游戏每帧反复创建、马上丢掉的东西，先省下其中一笔，验证你看到的约 14 ms 尖峰和偶尔掉到 60 多的 1% Low 有没有改善。
+-- **已定**：模组名 Allocation Lens，先减少垃圾产生。保持现有 GC 和堆设置，不催 JVM 回收。
+-- **环境与采样**：MC 1.21.1 / NeoForge / Java 21，纯客户端。内置按需短时 JFR 采样，由你在现有实例验证。
+-- **场景**：多人大厅与起床战争、高速跑图、大型整合包分别采样、排名和对照。
+-- **首轮范围**：原版和第三方 Mod 热点均可入选。按实测收益和安全性挑最多一个可独立关闭的补丁，附开关对照表；无安全候选就停在报告。
+-
+-### 2. 风险提示与预设兜底
+-- F3+1 的 14 ms 先当整帧观测值，不能当成 GC 暂停时长。少造垃圾可能只让 GC 间隔拉长；帧时间要另测。
+-- 先确认有没有重复劳动，再考虑复用。比如每帧临时数组可复用，但如果渲染器还握着旧数组，覆盖它会花屏。无法证明用完就走原逻辑。
+-- 不清第三方缓存、不改外部不可变对象、不默认启用全局对象池。不做 Rust、堆外内存、常驻 HUD 或 JVM 调参。新增适配范围先确认。
+-
+-### 3. 验收标准（Checklists）
+-- [ ] 能列出真实分配调用栈、分配类型、估算权重和场景；不确定的来源保留为未知。
+-- [ ] 同场景复测，补丁开启时目标路径分配稳定下降，整体分配和内存占用没有明显反弹。
+-- [ ] 分开报告“少造了多少垃圾”和“慢帧有没有减少”；只改善前者就只认前者。
+-- [ ] 无错绘、旧数据串帧、持续增长或明显帧时间回退；关闭补丁能恢复原行为。
+-
+----
+-
+-## Part 2：Agent 执行蓝图
+-
+-### 1. 上下文与约束
+-- 继承 AsyncGC 提案中的测量思路；Allocation Lens 首版只验证分配抑制。下列路径为未来职责示意，非已有文件。搭工程、改配置、依赖或测试不在本轮范围。
+-- 开发目标固定为 MC 1.21.1 / NeoForge / Java 21，纯客户端无需服务端安装。复测记录加载器构建号、JVM 和模组版本。
+-- 不调用 System.gc()，不调整收集器，不在后台访问游戏可变对象。不得用源码 new 次数估算分配，不用 GC 前后堆差当分配量。
+-
+-### 2. 分步实施步骤（Step-by-Step）
+-
+-#### Step 1：把帧时间和暂停放在一条时间线上
+-- **目标文件（拟）**：`diagnostics/FrameWindow.java`、`diagnostics/PauseTimeline.java`。
+-- **人话**：先确认那根尖峰里 GC 占了多久。
+-- 同一帧边界用单调时钟记相邻时间差。固定容量基本类型环形数组，记录覆盖次数；采集时不拼字符串、排序或写盘，结束后汇总。
+-- 优先使用 JFR 的 jdk.GCPhasePause 顶层暂停区间，按录制起止时的墙钟/单调时钟配对校时。避免把并发 GC 总周期算进暂停；重叠区间取并集。时钟漂移大或事件缺失则标未知，不填零。
+-- 输出每个慢帧的持续时间、暂停交集和未覆盖时间。若多数尖峰没有暂停重叠，保留分配分析，但将其他卡顿原因单列，不自行扩大优化范围。
+-
+-#### Step 2：抓真实分配，排前三个候选
+-- **目标文件（拟）**：`diagnostics/AllocationCapture.java`、`diagnostics/HotspotReport.java`。
+-- **人话**：找出谁在反复领新纸，先看最大头。
+-- 仅按需短录 60 秒 JFR，采集 jdk.ObjectAllocationSample 的 weight、objectClass、线程与栈；按分配类型和业务调用路径聚合权重，注明估算值。采样次数不当对象数。缺 JFR 或样本不足时提示缺口，不自动安装组件。
+-- 记录样本归属置信度，区分原版、模组、未知。Mixin 改过的原版栈需交叉检查；不凭包名判责。只在本地分析，默认分享汇总而非原始录制。
+-- 候选表：场景 | 调用链 | 类型 | 估算 MB/s | 每帧或每 tick | 持有者 | 失效条件 | 已有优化 | 可否安全替代。优先跨多轮稳定、边界清楚的原版或第三方热点。
+-
+-#### Step 3：只处理一个热点
+-- **目标文件（拟）**：`optimization/<已核实热点>.java`、`mixin/client/<对应方法>Mixin.java`；具体类和方法必须以样本与目标版本源码为准。
+-- **人话**：能省去的计算就省去，确实要算才考虑借一块旧白板。
+-- 首选消除中间容器或直接传基本类型。若实测为大临时数组，先证明调用同步消费、引用不逃逸、不会跨线程或交给 GPU。任一条件未知则跳过。
+-- 示例路径（非既定补丁）：申请 n 个元素 → 若重入、非所属线程或超过保留上限，按原方式分配 → 否则借用有上限的私有数组 → 覆盖有效区并保持原零初始化与长度语义 → 在 finally 归还。不能安全替代时保留原分支。
+-- 上限依据稳定样本的尺寸分布和总保留预算制定；异常大请求不扩充常驻容量。卸载世界释放持有引用。若热点是文本布局，要求明确内容、样式、字体、语言、缩放及资源重载失效条件，动态文本直接绕过。
+-- 不凭帧号复用异步数据；不引入通用 Arena。没有合格候选就记录原因并停止。
+-
+-#### Step 4：隔离兼容风险
+-- **目标区域（拟）**：客户端注入选择逻辑、每个补丁的独立开关与状态报告。
+-- **人话**：跟现有优化撞车时，宁可少开一个补丁。
+-- 第三方补丁按 Mod ID 和已验证版本独立加载；未安装时不得解析其类。分别验证缺席、匹配、不支持三种情况。
+-- 注入前核对版本、方法签名和已知同路径改写。检查实际安装的 Sodium、ImmediatelyFast、ModernFix 等；名单仅作排查提示。未知目标版本或已知冲突跳过，记录原因。禁止整方法覆盖和强制覆盖优先级。
+-- 关闭优化应可绕过注入，加载期选择注明需重启。不得承诺注入失败后能在运行期自动恢复。
+-
+-### 3. 测试与自检指令
+-- **本轮**：检查文档章节、边界及验收条件。未来具备工程并获确认后在 Windows 使用 `gradlew build -Djava.io.tmpdir=C:\Temp`。不下载游戏实例，实机交由用户验证。
+-- 分场景验证：大厅和起床战争记录人数与阶段；跑图固定路线、速度和区块预加载状态；大型整合包固定版本及操作序列。不跨场景合并排名或计算收益。
+-- **对照**：先测未装模组与仅记录帧时间的开销。固定 JVM 参数、模组、分辨率、帧率上限、视距和路线，预热到编译及区块加载稳定。补丁关 A、开 B，交替至少 3 对，每轮 120 秒。多人局记录人数和场景，单局只作线索。
+-- **分开测**：A/B 用相同 JFR 设置做分配对照；另跑关闭详细采样的帧时间对照。分配量按录制秒数和实际帧数归一化，tick 热点另按 tick 计。检查重复切世界后保留容量和自然回收后堆低点趋势。
+-- **口径**：帧时间 P50/P99/P99.9，超过 10、16.67、33.33 ms 的帧数/分钟；1% Low 定义为 1000 除以最慢 1% 帧的平均毫秒数（帧数向上取整）。单独列暂停次数、累计暂停和最大暂停。
+-- **判定**：报告各轮值和中位数；至少 2/3 配对同向且中位改善超过基线轮间波动才记作初步有效，否则加测或标不确定。目标分配降但整体分配或慢帧恶化，默认关闭并排查。
+-- **回归**：空场景、密集大厅、切世界、资源重载、重入与超限回退、开关重启。出现错绘、崩溃或持有旧世界立即停用。
+-- **结果表（待实测）**：
+-
+-| 组别 | 目标 MB/s | 总估算 MB/s | KB/帧 | P99 ms | 1% Low | >16.67 ms/分 | 暂停 ms/分 | 保留容量 |
+-|---|---|---|---|---|---|---|---|---|
+-| A 关闭 | — | — | — | — | — | — | — | — |
+-| B 开启 | — | — | — | — | — | — | — | — |
++# 任务规划：Allocation Lens｜从源头减少 Minecraft 临时分配
++
++> **状态**：v0.1 仅诊断，已实现客户端命令和报告；游戏内验证待用户完成。
++> **预计影响文件数**：本轮 1 个，仅 Plan.md；实现范围待首次采样后确定。
++
++---
++
++## 📋 Part 1：执行摘要（给人看 — 30秒速览）
++
++### 1. 目标与核心变更
++- **我们要做什么**：找出游戏每帧反复创建、马上丢掉的东西，先省下其中一笔，验证你看到的约 14 ms 尖峰和偶尔掉到 60 多的 1% Low 有没有改善。
++- **已定**：模组名 Allocation Lens，先减少垃圾产生。保持现有 GC 和堆设置，不催 JVM 回收。
++- **环境与采样**：MC 1.21.1 / NeoForge / Java 21，纯客户端。内置按需短时 JFR 采样，由你在现有实例验证。
++- **场景**：多人大厅与起床战争、高速跑图、大型整合包分别采样、排名和对照。
++- **首轮范围**：`/gc monior start` 开始，`/gc monior stop` 停止（也支持 monitor）。默认不录，最长 5 分钟，报告在实例的 `allocationlens/reports/`。本版不打补丁。
++
++### 2. 风险提示与预设兜底
++- F3+1 的 14 ms 先当整帧观测值，不能当成 GC 暂停时长。少造垃圾可能只让 GC 间隔拉长；帧时间要另测。
++- 先确认有没有重复劳动，再考虑复用。比如每帧临时数组可复用，但如果渲染器还握着旧数组，覆盖它会花屏。无法证明用完就走原逻辑。
++- 不清第三方缓存、不改外部不可变对象、不默认启用全局对象池。不做 Rust、堆外内存、常驻 HUD 或 JVM 调参。新增适配范围先确认。
++
++### 3. 验收标准（Checklists）
++- [ ] 能列出真实分配调用栈、分配类型、估算权重和场景；不确定的来源保留为未知。
++- [ ] 同场景复测，补丁开启时目标路径分配稳定下降，整体分配和内存占用没有明显反弹。
++- [ ] 分开报告“少造了多少垃圾”和“慢帧有没有减少”；只改善前者就只认前者。
++- [ ] 无错绘、旧数据串帧、持续增长或明显帧时间回退；关闭补丁能恢复原行为。
++
++---
++
++## Part 2：Agent 执行蓝图
++
++### 1. 上下文与约束
++- v0.1 工程位于 `allocationlens/`，入口 Allocationlens 负责指令和帧边界，Capture 负责录制与报告。Step 3–4 及优化对照留待拿到现场样本后另行确认。
++- 开发目标固定为 MC 1.21.1 / NeoForge / Java 21，纯客户端无需服务端安装。复测记录加载器构建号、JVM 和模组版本。
++- 不调用 System.gc()，不调整收集器，不在后台访问游戏可变对象。不得用源码 new 次数估算分配，不用 GC 前后堆差当分配量。
++
++### 2. 分步实施步骤（Step-by-Step）
++
++#### Step 1：把帧时间和暂停放在一条时间线上
++- **目标文件（拟）**：`diagnostics/FrameWindow.java`、`diagnostics/PauseTimeline.java`。
++- **人话**：先确认那根尖峰里 GC 占了多久。
++- 同一帧边界用单调时钟记相邻时间差。固定容量基本类型环形数组，记录覆盖次数；采集时不拼字符串、排序或写盘，结束后汇总。
++- 优先使用 JFR 的 jdk.GCPhasePause 顶层暂停区间，按录制起止时的墙钟/单调时钟配对校时。避免把并发 GC 总周期算进暂停；重叠区间取并集。时钟漂移大或事件缺失则标未知，不填零。
++- 输出每个慢帧的持续时间、暂停交集和未覆盖时间。若多数尖峰没有暂停重叠，保留分配分析，但将其他卡顿原因单列，不自行扩大优化范围。
++
++#### Step 2：抓真实分配，排前三个候选
++- **目标文件（拟）**：`diagnostics/AllocationCapture.java`、`diagnostics/HotspotReport.java`。
++- **人话**：找出谁在反复领新纸，先看最大头。
++- 手动录制，建议约 60 秒。按 jdk.ObjectAllocationSample.weight 估算分配量，按线程、类型、调用栈聚合。样本少时提示复测。
++- 记录样本归属置信度，区分原版、模组、未知。Mixin 改过的原版栈需交叉检查；不凭包名判责。只在本地分析，默认分享汇总而非原始录制。
++- 候选表：场景 | 调用链 | 类型 | 估算 MB/s | 每帧或每 tick | 持有者 | 失效条件 | 已有优化 | 可否安全替代。优先跨多轮稳定、边界清楚的原版或第三方热点。
++
++#### Step 3：只处理一个热点
++- **目标文件（拟）**：`optimization/<已核实热点>.java`、`mixin/client/<对应方法>Mixin.java`；具体类和方法必须以样本与目标版本源码为准。
++- **人话**：能省去的计算就省去，确实要算才考虑借一块旧白板。
++- 首选消除中间容器或直接传基本类型。若实测为大临时数组，先证明调用同步消费、引用不逃逸、不会跨线程或交给 GPU。任一条件未知则跳过。
++- 示例路径（非既定补丁）：申请 n 个元素 → 若重入、非所属线程或超过保留上限，按原方式分配 → 否则借用有上限的私有数组 → 覆盖有效区并保持原零初始化与长度语义 → 在 finally 归还。不能安全替代时保留原分支。
++- 上限依据稳定样本的尺寸分布和总保留预算制定；异常大请求不扩充常驻容量。卸载世界释放持有引用。若热点是文本布局，要求明确内容、样式、字体、语言、缩放及资源重载失效条件，动态文本直接绕过。
++- 不凭帧号复用异步数据；不引入通用 Arena。没有合格候选就记录原因并停止。
++
++#### Step 4：隔离兼容风险
++- **目标区域（拟）**：客户端注入选择逻辑、每个补丁的独立开关与状态报告。
++- **人话**：跟现有优化撞车时，宁可少开一个补丁。
++- 第三方补丁按 Mod ID 和已验证版本独立加载；未安装时不得解析其类。分别验证缺席、匹配、不支持三种情况。
++- 注入前核对版本、方法签名和已知同路径改写。检查实际安装的 Sodium、ImmediatelyFast、ModernFix 等；名单仅作排查提示。未知目标版本或已知冲突跳过，记录原因。禁止整方法覆盖和强制覆盖优先级。
++- 关闭优化应可绕过注入，加载期选择注明需重启。不得承诺注入失败后能在运行期自动恢复。
++
++### 3. 测试与自检指令
++- **本轮**：Java 21 独立小堆探针验证分配、暂停交集和空会话；Gradle 无项目测试。Windows 构建 `gradlew build -Djava.io.tmpdir=C:\Temp --offline`。不下载游戏实例。实机请测试两种拼法、重复启动、空闲停止、切服和自动停止。
++- 分场景验证：大厅和起床战争记录人数与阶段；跑图固定路线、速度和区块预加载状态；大型整合包固定版本及操作序列。不跨场景合并排名或计算收益。
++- **对照**：先测未装模组与仅记录帧时间的开销。固定 JVM 参数、模组、分辨率、帧率上限、视距和路线，预热到编译及区块加载稳定。补丁关 A、开 B，交替至少 3 对，每轮 120 秒。多人局记录人数和场景，单局只作线索。
++- **分开测**：A/B 用相同 JFR 设置做分配对照；另跑关闭详细采样的帧时间对照。分配量按录制秒数和实际帧数归一化，tick 热点另按 tick 计。检查重复切世界后保留容量和自然回收后堆低点趋势。
++- **口径**：帧时间 P50/P99/P99.9，超过 10、16.67、33.33 ms 的帧数/分钟；1% Low 定义为 1000 除以最慢 1% 帧的平均毫秒数（帧数向上取整）。单独列暂停次数、累计暂停和最大暂停。
++- **判定**：报告各轮值和中位数；至少 2/3 配对同向且中位改善超过基线轮间波动才记作初步有效，否则加测或标不确定。目标分配降但整体分配或慢帧恶化，默认关闭并排查。
++- **回归**：空场景、密集大厅、切世界、资源重载、重入与超限回退、开关重启。出现错绘、崩溃或持有旧世界立即停用。
++- **结果表（待实测）**：
++
++| 组别 | 目标 MB/s | 总估算 MB/s | KB/帧 | P99 ms | 1% Low | >16.67 ms/分 | 暂停 ms/分 | 保留容量 |
++|---|---|---|---|---|---|---|---|---|
++| A 关闭 | — | — | — | — | — | — | — | — |
++| B 开启 | — | — | — | — | — | — | — | — |
