@@ -1,0 +1,71 @@
+{
+  "version": "0.2.0",
+  "configurations": [
+    {
+      "type": "java",
+      "request": "launch",
+      "name": "Client",
+      "presentation": {
+        "group": "Mod Development - allocationlens",
+        "order": 0
+      },
+      "projectName": "allocationlens",
+      "mainClass": "net.neoforged.devlaunch.Main",
+      "args": [
+        "@C:\\Users\\zhenz\\Desktop\\谁都别动\\异步GC\\allocationlens\\build\\moddev\\clientRunProgramArgs.txt"
+      ],
+      "vmArgs": [
+        "@C:\\Users\\zhenz\\Desktop\\谁都别动\\异步GC\\allocationlens\\build\\moddev\\clientRunVmArgs.txt",
+        "-Dfml.modFolders\u003dallocationlens%%C:\\Users\\zhenz\\Desktop\\谁都别动\\异步GC\\allocationlens\\bin\\main"
+      ],
+      "cwd": "${workspaceFolder}\\run",
+      "env": {},
+      "console": "internalConsole",
+      "shortenCommandLine": "none"
+    },
+    {
+      "type": "java",
+      "request": "launch",
+      "name": "Data",
+      "presentation": {
+        "group": "Mod Development - allocationlens",
+        "order": 1
+      },
+      "projectName": "allocationlens",
+      "mainClass": "net.neoforged.devlaunch.Main",
+      "args": [
+        "@C:\\Users\\zhenz\\Desktop\\谁都别动\\异步GC\\allocationlens\\build\\moddev\\dataRunProgramArgs.txt"
+      ],
+      "vmArgs": [
+        "@C:\\Users\\zhenz\\Desktop\\谁都别动\\异步GC\\allocationlens\\build\\moddev\\dataRunVmArgs.txt",
+        "-Dfml.modFolders\u003dallocationlens%%C:\\Users\\zhenz\\Desktop\\谁都别动\\异步GC\\allocationlens\\bin\\main"
+      ],
+      "cwd": "${workspaceFolder}\\run",
+      "env": {},
+      "console": "internalConsole",
+      "shortenCommandLine": "none"
+    },
+    {
+      "type": "java",
+      "request": "launch",
+      "name": "Server",
+      "presentation": {
+        "group": "Mod Development - allocationlens",
+        "order": 2
+      },
+      "projectName": "allocationlens",
+      "mainClass": "net.neoforged.devlaunch.Main",
+      "args": [
+        "@C:\\Users\\zhenz\\Desktop\\谁都别动\\异步GC\\allocationlens\\build\\moddev\\serverRunProgramArgs.txt"
+      ],
+      "vmArgs": [
+        "@C:\\Users\\zhenz\\Desktop\\谁都别动\\异步GC\\allocationlens\\build\\moddev\\serverRunVmArgs.txt",
+        "-Dfml.modFolders\u003dallocationlens%%C:\\Users\\zhenz\\Desktop\\谁都别动\\异步GC\\allocationlens\\bin\\main"
+      ],
+      "cwd": "${workspaceFolder}\\run",
+      "env": {},
+      "console": "internalConsole",
+      "shortenCommandLine": "none"
+    }
+  ]
+}
